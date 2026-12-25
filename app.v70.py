@@ -465,7 +465,6 @@ def insert_record(data, user_id: str = "default"):
     if use_postgres():
         with _pg_connect() as conn, conn.cursor() as cur:
             cur.execute(_to_pg_sql(sql_sqlite), params)
-        conn.commit()
         return
     with get_connection() as conn:
         conn.execute(sql_sqlite, params)
@@ -476,7 +475,6 @@ def delete_record(record_id, user_id: str = "default"):
     if use_postgres():
         with _pg_connect() as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM wrong_answers WHERE id = %s AND user_id = %s", (record_id, user_id))
-        conn.commit()
         return
     with get_connection() as conn:
         conn.execute("DELETE FROM wrong_answers WHERE id = ? AND user_id = ?", (record_id, user_id))
@@ -587,7 +585,6 @@ def toggle_checklist_cleared(item_id: int, cleared: bool, user_id: str = "defaul
     if use_postgres():
         with _pg_connect() as conn, conn.cursor() as cur:
             cur.execute("UPDATE pattern_checklist SET status=%s, updated_at=%s WHERE id=%s AND user_id=%s", (status, now, item_id, user_id))
-        conn.commit()
         return
     with get_connection() as conn:
         conn.execute("UPDATE pattern_checklist SET status=?, updated_at=? WHERE id=? AND user_id=?", (status, now, item_id, user_id))
@@ -599,7 +596,6 @@ def update_checklist_text(item_id: int, text: str, user_id: str = "default"):
     if use_postgres():
         with _pg_connect() as conn, conn.cursor() as cur:
             cur.execute("UPDATE pattern_checklist SET pattern_text=%s, updated_at=%s WHERE id=%s AND user_id=%s", (text, now, item_id, user_id))
-        conn.commit()
         return
     with get_connection() as conn:
         conn.execute("UPDATE pattern_checklist SET pattern_text=?, updated_at=? WHERE id=? AND user_id=?", (text, now, item_id, user_id))
@@ -628,7 +624,6 @@ def delete_checklist_item(item_id: int, user_id: str = "default"):
     if use_postgres():
         with _pg_connect() as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM pattern_checklist WHERE id=%s AND user_id=%s", (item_id, user_id))
-        conn.commit()
         return
     with get_connection() as conn:
         conn.execute("DELETE FROM pattern_checklist WHERE id=? AND user_id=?", (item_id, user_id))
@@ -643,7 +638,6 @@ def cleanup_checklist(remove_cleared: bool = False, deduplicate: bool = True, us
             if remove_cleared:
                 cur.execute("DELETE FROM pattern_checklist WHERE user_id=%s AND status='cleared'", (user_id,))
                 removed += cur.rowcount or 0
-        conn.commit()
         return removed, merged
     with get_connection() as conn:
         if remove_cleared:
@@ -671,7 +665,6 @@ def merge_checklist_items(keep_id: int, drop_id: int, merged_text: str, user_id:
         with _pg_connect() as conn, conn.cursor() as cur:
             cur.execute("UPDATE pattern_checklist SET pattern_text=%s, updated_at=%s WHERE id=%s AND user_id=%s", (merged_text.strip(), now, keep_id, user_id))
             cur.execute("DELETE FROM pattern_checklist WHERE id=%s AND user_id=%s", (drop_id, user_id))
-        conn.commit()
         return
     with get_connection() as conn:
         conn.execute("UPDATE pattern_checklist SET pattern_text=?, updated_at=? WHERE id=? AND user_id=?", (merged_text.strip(), now, keep_id, user_id))
@@ -906,7 +899,8 @@ def _local_ocr_fallback(image_bytes: bytes) -> str | None:
 
 def extract_from_image(image_bytes: bytes, mime_type: str, content_role: str, question_number: str = ""):
     q_hint = f"\n중요: 문항 번호 '{question_number}' 에 해당하는 내용만 추출하라." if (question_number or "").strip() else ""
-    prompt = f"""너는 수학 시험지/노트 이미지를 읽는 인식 AI다.{q_hint}
+    role_hint = {"question": "문제", "student_solution": "학생 풀이", "ideal_solution": "참고 풀이", "ebs": "EBS/추가 해설"}.get(content_role, "수학 자료")
+    prompt = f"""너는 수학 시험지/노트 이미지를 읽는 인식 AI다. 주된 내용은 {role_hint}이다.{q_hint}
 반드시 JSON만 출력:
 {{"content_type":"problem","text":"","answer_hint":"","exam_info":"정보 없음","uncertain":[],"role_match":true,"role_note":"","found_question_number":""}}"""
     tiers = [(GEMINI_FLASH, f"Gemini ({GEMINI_FLASH})"), (GEMINI_LITE, f"Gemini ({GEMINI_LITE})")]
@@ -975,26 +969,76 @@ def analyze_wrong_answer(
 
 
 def ask_helper_ai(question_text: str, chat_history: list[dict], user_msg: str):
-    reply, provider, fallback_note, errors = run_tiered_text(f"맥락:{question_text[:600]}\n질문:{user_msg}", ["groq", "gemini_lite"], "helper_ai")
+    history_text = "\n".join(
+        f"{('사용자' if m.get('role') == 'user' else 'AI')}: {m.get('content', '')}"
+        for m in (chat_history or [])[-8:]
+    )
+    prompt = f"너는 수학 문제 작성·검토 보조자다. 개념과 공식 확인, 풀이 논리 검토를 돕되 문제 맥락을 유지하고 오류나 불확실성을 분명히 말하라.\n맥락:{question_text[:2500]}\n이전 대화:{history_text}\n질문:{user_msg}"
+    reply, provider, fallback_note, errors = run_tiered_text(prompt, ["groq", "gemini_lite"], "helper_ai")
     return reply, provider, fallback_note, errors
 
 
 def ask_socratic_ai(question: str, student_solution: str, chat_history: list, user_msg: str):
-    reply, provider, fallback_note, errors = run_tiered_text(f"문제:{question[:500]}\n풀이:{student_solution[:500]}\n질문:{user_msg}", ["gemini_flash", "groq", "gemini_lite"], "helper_ai")
+    history_text = "\n".join(
+        f"{('학생' if m.get('role') == 'user' else '코치')}: {m.get('content', '')}"
+        for m in (chat_history or [])[-8:]
+    )
+    prompt = f"""너는 정답을 바로 알려주지 않는 수학 소크라테스식 코치다. 학생이 스스로 다음 단계를 찾도록 질문과 짧은 힌트를 제공하라. 풀이를 통째로 대신하지 말고, 학생의 질문에 맞춰 한 단계씩 돕는다.
+[문제] {question[:2500]}
+[학생 풀이] {student_solution[:2500]}
+[이전 대화] {history_text}
+[학생의 새 메시지] {user_msg}
+"""
+    reply, provider, fallback_note, errors = run_tiered_text(prompt, ["gemini_flash", "groq", "gemini_lite"], "helper_ai")
     return reply, provider, fallback_note, errors
 
 
 def render_helper_ai_panel(question_text: str, key_prefix: str = "main"):
-    st.markdown("**작성 AI** — 기초 지식·공식 확인용")
-    for m in st.session_state["helper_messages"]:
+    st.markdown("**작성 도움 AI** — 개념·공식·풀이 과정 확인")
+    messages_key = f"helper_messages_{key_prefix}"
+    st.session_state.setdefault(messages_key, [])
+    for m in st.session_state[messages_key]:
         st.chat_message(m["role"]).write(m["content"])
     with st.form(key=f"helper_form_{key_prefix}", clear_on_submit=True):
-        q_msg = st.text_input("기초 지식·공식·과정이 맞는지 물어보세요")
+        q_msg = st.text_input("기초 지식·공식·풀이 과정에 관해 질문하세요", key=f"helper_input_{key_prefix}")
         submitted = st.form_submit_button("질문 보내기")
     if submitted and q_msg.strip():
-        st.session_state["helper_messages"].append({"role": "user", "content": q_msg.strip()})
-        ans, _, _, _ = ask_helper_ai(question_text or "", st.session_state["helper_messages"], q_msg.strip())
-        st.session_state["helper_messages"].append({"role": "assistant", "content": ans})
+        st.session_state[messages_key].append({"role": "user", "content": q_msg.strip()})
+        with st.spinner("AI가 답변을 작성하고 있습니다..."):
+            try:
+                ans, provider, fallback_note, errors = ask_helper_ai(question_text or "", st.session_state[messages_key], q_msg.strip())
+                st.session_state[messages_key].append({"role": "assistant", "content": ans})
+                st.session_state["helper_last_meta"] = provider
+                if fallback_note:
+                    st.warning(fallback_note)
+            except Exception as exc:
+                st.error(f"작성 도움 AI 호출 실패: {exc}")
+        st.rerun()
+
+
+def render_socratic_panel(question_text: str, solution_text: str, key_prefix: str = "main"):
+    st.markdown("**소크라테스식 풀이 코치** — 답을 바로 제시하기보다 다음 사고 단계를 유도합니다.")
+    messages_key = f"socratic_chat_{key_prefix}"
+    st.session_state.setdefault(messages_key, [])
+    for m in st.session_state[messages_key]:
+        st.chat_message(m["role"]).write(m["content"])
+    with st.form(key=f"socratic_form_{key_prefix}", clear_on_submit=True):
+        user_msg = st.text_input("어디서 막혔는지, 어떤 판단이 필요한지 입력하세요", key=f"socratic_input_{key_prefix}")
+        submitted = st.form_submit_button("코치에게 질문")
+    if submitted and user_msg.strip():
+        history = st.session_state[messages_key]
+        history.append({"role": "user", "content": user_msg.strip()})
+        with st.spinner("코치가 풀이 맥락을 살펴보고 있습니다..."):
+            try:
+                answer, provider, fallback_note, errors = ask_socratic_ai(question_text or "", solution_text or "", history, user_msg.strip())
+                history.append({"role": "assistant", "content": answer})
+                if fallback_note:
+                    st.warning(fallback_note)
+            except Exception as exc:
+                st.error(f"소크라테스식 코치 호출 실패: {exc}")
+        st.rerun()
+    if st.button("소크라테스 대화 초기화", key=f"clear_socratic_{key_prefix}"):
+        st.session_state[messages_key] = []
         st.rerun()
 
 
@@ -1080,8 +1124,8 @@ def reset_all_inputs_cb():
     clear_analysis()
 
 
-def queue_load_record_cb(record_id: int):
-    rec = fetch_record(record_id)
+def queue_load_record_cb(record_id: int, user_id: str | None = None):
+    rec = fetch_record(record_id, user_id or st.session_state.get("auth_user_id", "default"))
     if not rec:
         return
     st.session_state["edit_record_id"] = rec["id"]
@@ -1140,6 +1184,49 @@ with tab_new:
     else:
         subject = st.selectbox("과목", SUBJECTS_2028_ONWARD, key="subject_input")
 
+    with st.expander("📷 이미지·PDF에서 문제/풀이 인식하기", expanded=False):
+        st.caption("파일을 인식한 뒤 아래 대상 입력창에 텍스트를 반영합니다. OCR 결과는 수식·기호를 반드시 확인하세요.")
+        upload_target = st.selectbox("인식 결과를 넣을 입력란", ["question", "student_solution", "ideal_solution", "ebs"], format_func=lambda x: {"question":"문제", "student_solution":"내 풀이", "ideal_solution":"참고 풀이", "ebs":"EBS/추가 해설"}[x], key="upload_target")
+        image_file = st.file_uploader("이미지 업로드 (PNG/JPG/JPEG/WEBP)", type=["png", "jpg", "jpeg", "webp"], key="math_image_upload")
+        if image_file is not None and st.button("🧠 이미지 OCR 실행", key="run_image_ocr"):
+            with st.spinner("이미지를 읽고 있습니다..."):
+                try:
+                    parsed = extract_from_image(image_file.getvalue(), image_file.type or "image/png", upload_target, question_number)
+                    if parsed.get("text"):
+                        apply_upload_result(parsed, upload_target)
+                        st.success(f"인식 완료 · 제공자: {parsed.get('provider', '알 수 없음')}. 입력란에 반영했습니다.")
+                        st.session_state["photo_uncertain"] = parsed.get("uncertain", [])
+                        if parsed.get("uncertain"):
+                            st.warning("검수 필요: " + ", ".join(map(str, parsed["uncertain"])))
+                    else:
+                        st.error("인식 결과가 비어 있습니다. 더 선명한 이미지 또는 수동 입력을 이용하세요.")
+                    if parsed.get("fallback_note"):
+                        st.info(parsed["fallback_note"])
+                    if parsed.get("errors"):
+                        with st.expander("OCR 시도 오류 보기"):
+                            st.code("\n".join(parsed["errors"]))
+                except Exception as exc:
+                    st.error(f"이미지 OCR 실패: {exc}")
+        pdf_file = st.file_uploader("PDF 업로드 (기출/해설)", type=["pdf"], key="math_pdf_upload")
+        if pdf_file is not None and st.button("📄 PDF에서 문항 추출", key="run_pdf_extract"):
+            if not question_number.strip():
+                st.warning("PDF에서 특정 문항을 찾으려면 먼저 문제 번호를 입력하세요.")
+            else:
+                with st.spinner("PDF 페이지를 찾고 이미지 인식을 수행합니다..."):
+                    try:
+                        result = extract_from_pdf_bytes(pdf_file.getvalue(), question_number)
+                        extracted = result.get("ai_recognized") or result.get("text_excerpt") or ""
+                        if extracted:
+                            st.session_state[f"{upload_target}_input"] = extracted[:12000]
+                            st.success(f"PDF 추출 완료 · 후보 페이지: {result.get('matched_pages', [])}. 선택한 입력란에 반영했습니다.")
+                            st.text_area("PDF 추출 결과 미리보기", value=extracted, height=180, key="pdf_extract_preview")
+                        else:
+                            st.warning("문항을 찾지 못했습니다. 문제 번호와 PDF 텍스트를 확인하세요.")
+                        if result.get("errors"):
+                            st.warning("일부 페이지 인식 오류: " + " | ".join(result["errors"][:3]))
+                    except Exception as exc:
+                        st.error(f"PDF 추출 실패: {exc}")
+
     title = st.text_input("기록 제목", key="title_input")
     question = st.text_area("문제", height=150, key="question_input")
     ideal_solution = st.text_area("참고 풀이 (공식 해설 등)", height=90, key="ideal_solution_input")
@@ -1150,14 +1237,37 @@ with tab_new:
     error_type = st.selectbox("내가 생각하는 오류 유형", ERROR_TYPES, key="error_type_input")
     error_step = st.text_area("오류가 발생한 단계", height=80, key="error_step_input")
     analyze_clicked = st.button("🤖 오답 AI 분석하기", type="primary", use_container_width=True)
-    if analyze_clicked and question.strip() and student_solution.strip() and correct_answer.strip():
-        res = analyze_wrong_answer(question, student_solution, correct_answer, ideal_solution, error_type, error_step, problem_type, exam_year, exam_type, question_number, ebs_solution, subject, exam_format, self_why_wrong)
-        st.session_state["ai_analysis"] = res["analysis"]
-        st.session_state["ai_pattern_name"] = res["pattern_name"]
-        st.session_state["ai_correction_suggestion"] = res["correction_suggestion"]
+    if analyze_clicked:
+        if not question.strip() or not student_solution.strip() or not correct_answer.strip():
+            st.warning("문제, 내 풀이, 정답을 입력한 뒤 분석을 실행하세요.")
+        else:
+            with st.spinner("AI가 오답 원인을 분석하고 있습니다..."):
+                try:
+                    res = analyze_wrong_answer(question, student_solution, correct_answer, ideal_solution, error_type, error_step, problem_type, exam_year, exam_type, question_number, ebs_solution, subject, exam_format, self_why_wrong)
+                    st.session_state["ai_analysis"] = res["analysis"]
+                    st.session_state["ai_pattern_name"] = res["pattern_name"]
+                    st.session_state["ai_correction_suggestion"] = res["correction_suggestion"]
+                    st.session_state["ai_recommended_type"] = res["recommended_error_type"]
+                    st.session_state["ai_recommended_step"] = res["recommended_error_step"]
+                    st.session_state["analysis_provider"] = res["provider"]
+                    st.session_state["analysis_fallback_note"] = res["fallback_note"]
+                    st.session_state["analysis_errors"] = res["errors"]
+                except Exception as exc:
+                    st.error(f"오답 분석 AI 호출 실패: {exc}")
     if st.session_state.get("ai_analysis"):
         st.markdown(st.session_state["ai_analysis"])
+        st.caption(f"AI 제공자: {st.session_state.get('analysis_provider', '미확인')}")
+        if st.session_state.get("analysis_fallback_note"):
+            st.info(st.session_state["analysis_fallback_note"])
+        if st.session_state.get("analysis_errors"):
+            with st.expander("AI 폴백/호출 오류 세부 정보"):
+                st.code("\n".join(st.session_state["analysis_errors"]))
         st.button("⬇️ AI 추천(오류유형·단계) 불러오기", on_click=apply_ai_recommendation_cb, use_container_width=True)
+    with st.expander("🧭 소크라테스식 AI 풀이 코치", expanded=False):
+        render_socratic_panel(question, student_solution, key_prefix="new")
+    with st.expander("✏️ 작성 도움 AI", expanded=False):
+        render_helper_ai_panel(question + "\n내 풀이: " + student_solution + "\n참고 풀이: " + ideal_solution, key_prefix="new")
+
     correction_method = st.text_area("교정 방법 · 행동강령", height=70, key="correction_method_input")
     review_note = st.text_area("복습 메모", key="review_note_input")
     if st.button("💾 현재 오답 기록 저장", type="primary", use_container_width=True):
