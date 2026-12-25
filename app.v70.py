@@ -22,7 +22,6 @@ APP_TITLE = "AI 오답노트 워크스페이스 (v70)"
 EXAM_TYPES = ["기출", "비기출"]
 ERROR_TAGS = ["개념 부족", "계산 실수", "문제 이해", "시간 부족", "선지 함정"]
 STATUS_OPTIONS = ["미해결", "재풀이 중", "복습 완료"]
-SUBJECT_OPTIONS = ["수학", "영어", "국어", "탐구", "기타"]
 
 
 def _mask_db_url(url: str) -> str:
@@ -104,7 +103,6 @@ CREATE TABLE IF NOT EXISTS wrong_answer_items (
     owner_user_id TEXT NOT NULL,
     owner_label TEXT NOT NULL DEFAULT '',
     exam_type TEXT NOT NULL DEFAULT '기출',
-    subject TEXT NOT NULL DEFAULT '수학',
     title TEXT NOT NULL,
     question_text TEXT NOT NULL DEFAULT '',
     student_attempt TEXT NOT NULL DEFAULT '',
@@ -165,9 +163,6 @@ def write_audit_log(
         logger.warning("감사 로그 기록 생략 (%s)", action)
 
 
-# ---------------------------------------------------------------------------
-# AI 분석 (Gemini 우선 -> Groq openai/gpt-oss-120b 폴백 -> 기본 안내)
-# ---------------------------------------------------------------------------
 def _post_json(
     url: str,
     headers: dict[str, str],
@@ -186,7 +181,6 @@ def _post_json(
 
 def analyze_wrong_answer_with_ai(
     exam_type: str,
-    subject: str,
     title: str,
     question_text: str,
     student_attempt: str,
@@ -195,7 +189,7 @@ def analyze_wrong_answer_with_ai(
     image_mime: str = "image/png",
 ) -> tuple[str, str]:
     prompt = (
-        f"과목: {subject} | 구분: {exam_type} | 문항명: {title}\n"
+        f"구분: {exam_type} | 문항명: {title}\n"
         f"학생 자가진단 태그: {error_tag}\n"
         f"문제 내용:\n{question_text.strip() or '(첨부 이미지 참고)'}\n\n"
         f"학생 풀이/답안:\n{student_attempt.strip() or '(직접 입력 없음)'}\n\n"
@@ -261,15 +255,12 @@ def analyze_wrong_answer_with_ai(
 
     fallback = (
         f"1. 핵심 오답 원인: '{error_tag}' 관점에서 조건 누락이나 풀이 순서를 다시 점검하세요.\n"
-        f"2. 단계별 풀이 방향: {exam_type}({subject}) 문제의 요구사항과 주어진 수치를 분리해 다시 적어보세요.\n"
+        f"2. 단계별 풀이 방향: {exam_type} 문제의 요구사항과 주어진 수치를 분리해 다시 적어보세요.\n"
         "3. 재풀이 체크리스트: 해설을 보지 않고 핵심 1문제를 처음부터 끝까지 다시 풀어보기"
     )
     return "fallback-template", fallback
 
 
-# ---------------------------------------------------------------------------
-# CRUD
-# ---------------------------------------------------------------------------
 def list_items(
     user_id: str,
     role: str,
@@ -295,12 +286,12 @@ def list_items(
         params.append(error_tag)
     if search.strip():
         like = f"%{search.strip()}%"
-        clauses.append("(title ILIKE %s OR question_text ILIKE %s OR subject ILIKE %s)")
-        params.extend([like, like, like])
+        clauses.append("(title ILIKE %s OR question_text ILIKE %s)")
+        params.extend([like, like])
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     sql = f"""
-        SELECT id, owner_user_id, owner_label, exam_type, subject, title,
+        SELECT id, owner_user_id, owner_label, exam_type, title,
                question_text, student_attempt, error_tag, status, rechecked,
                ai_provider, ai_feedback, created_at, updated_at
         FROM wrong_answer_items
@@ -320,18 +311,17 @@ def create_item(payload: dict[str, Any], user_id: str, label: str, role: str) ->
             cur.execute(
                 """
                 INSERT INTO wrong_answer_items (
-                    owner_user_id, owner_label, exam_type, subject, title,
+                    owner_user_id, owner_label, exam_type, title,
                     question_text, student_attempt, error_tag, status, rechecked,
                     ai_provider, ai_feedback
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
                 (
                     user_id,
                     label,
                     payload["exam_type"],
-                    payload["subject"],
                     payload["title"].strip(),
                     payload["question_text"],
                     payload["student_attempt"],
@@ -352,7 +342,6 @@ def update_item(item_id: int, payload: dict[str, Any], user_id: str, role: str) 
     owner_clause = "" if role == "admin" else " AND owner_user_id = %s"
     params: list[Any] = [
         payload["exam_type"],
-        payload["subject"],
         payload["title"].strip(),
         payload["question_text"],
         payload["student_attempt"],
@@ -369,7 +358,7 @@ def update_item(item_id: int, payload: dict[str, Any], user_id: str, role: str) 
 
     sql = f"""
         UPDATE wrong_answer_items
-        SET exam_type=%s, subject=%s, title=%s, question_text=%s,
+        SET exam_type=%s, title=%s, question_text=%s,
             student_attempt=%s, error_tag=%s, status=%s, rechecked=%s,
             ai_provider=%s, ai_feedback=%s, updated_at=%s
         WHERE id=%s{owner_clause}
@@ -437,9 +426,6 @@ def list_audit_logs(limit: int = 100) -> list[dict[str, Any]]:
             return list(cur.fetchall())
 
 
-# ---------------------------------------------------------------------------
-# 인증 UI
-# ---------------------------------------------------------------------------
 def render_login(codes: dict[str, dict[str, Any]]) -> None:
     st.title(APP_TITLE)
     st.caption("발급된 접속 코드로 로그인하세요.")
@@ -462,9 +448,6 @@ def render_login(codes: dict[str, dict[str, Any]]) -> None:
         st.rerun()
 
 
-# ---------------------------------------------------------------------------
-# 메인 앱
-# ---------------------------------------------------------------------------
 def main() -> None:
     st.set_page_config(page_title=APP_TITLE, layout="wide")
 
@@ -504,13 +487,12 @@ def main() -> None:
         tab_names.append("감사 로그")
     tabs = st.tabs(tab_names)
 
-    # 1. 체크리스트·필터·CSV
     with tabs[0]:
         f1, f2, f3, f4 = st.columns([1, 1, 1, 2])
         f_exam = f1.selectbox("기출/비기출", ["전체"] + EXAM_TYPES)
         f_status = f2.selectbox("상태", ["전체"] + STATUS_OPTIONS)
         f_tag = f3.selectbox("오답 태그", ["전체"] + ERROR_TAGS)
-        f_search = f4.text_input("검색(문항명/문제/과목)")
+        f_search = f4.text_input("검색(문항명/문제)")
 
         try:
             rows = list_items(user_id, role, f_exam, f_status, f_tag, f_search)
@@ -529,7 +511,7 @@ def main() -> None:
         if rows:
             df = pd.DataFrame(rows)
             st.dataframe(
-                df[["id", "owner_user_id", "exam_type", "subject", "title", "error_tag", "status", "rechecked", "ai_provider", "updated_at"]],
+                df[["id", "owner_user_id", "exam_type", "title", "error_tag", "status", "rechecked", "ai_provider", "updated_at"]],
                 use_container_width=True,
                 hide_index=True,
             )
@@ -550,7 +532,7 @@ def main() -> None:
                     label_visibility="collapsed",
                 )
                 c_info.markdown(
-                    f"**#{r['id']} [{r['exam_type']}·{r['subject']}] {r['title']}** "
+                    f"**#{r['id']} [{r['exam_type']}] {r['title']}** "
                     f"`{r['error_tag']}` · `{r['status']}`"
                 )
                 if checked != bool(r["rechecked"]):
@@ -561,18 +543,16 @@ def main() -> None:
         else:
             st.info("조건에 맞는 오답 항목이 없습니다.")
 
-    # 2. 오답 등록 + AI 분석
     with tabs[1]:
         st.session_state.setdefault("draft_ai_provider", "")
         st.session_state.setdefault("draft_ai_feedback", "")
 
-        c1, c2, c3, c4 = st.columns(4)
+        c1, c2, c3 = st.columns(3)
         exam_type = c1.selectbox("구분", EXAM_TYPES, key="new_exam_type")
-        subject = c2.selectbox("과목", SUBJECT_OPTIONS, key="new_subject")
-        error_tag = c3.selectbox("오답 태그", ERROR_TAGS, key="new_error_tag")
-        status = c4.selectbox("상태", STATUS_OPTIONS, key="new_status")
+        error_tag = c2.selectbox("오답 태그", ERROR_TAGS, key="new_error_tag")
+        status = c3.selectbox("상태", STATUS_OPTIONS, key="new_status")
 
-        title = st.text_input("문항 제목 *", placeholder="예: 2025 수능 수학 14번", key="new_title")
+        title = st.text_input("문항 제목 *", placeholder="예: 14번", key="new_title")
         question_text = st.text_area("문제 텍스트", height=120, key="new_question")
         student_attempt = st.text_area("내 풀이 / 오답 메모", height=120, key="new_attempt")
         uploaded_img = st.file_uploader("문제/손글씨 이미지(선택)", type=["png", "jpg", "jpeg", "webp"])
@@ -588,7 +568,6 @@ def main() -> None:
                 with st.spinner("AI 분석 중..."):
                     provider, feedback = analyze_wrong_answer_with_ai(
                         exam_type=exam_type,
-                        subject=subject,
                         title=title or "무제",
                         question_text=question_text,
                         student_attempt=student_attempt,
@@ -612,7 +591,6 @@ def main() -> None:
                     new_id = create_item(
                         {
                             "exam_type": exam_type,
-                            "subject": subject,
                             "title": title,
                             "question_text": question_text,
                             "student_attempt": student_attempt,
@@ -633,7 +611,6 @@ def main() -> None:
                 except Exception as exc:
                     st.error(f"저장 실패: {exc}")
 
-    # 3. 수정·삭제
     with tabs[2]:
         try:
             rows = list_items(user_id, role)
@@ -649,11 +626,10 @@ def main() -> None:
             target = opt_map[selected_key]
 
             with st.form("edit_wrong_answer_form"):
-                c1, c2, c3, c4 = st.columns(4)
+                c1, c2, c3 = st.columns(3)
                 e_exam = c1.selectbox("구분", EXAM_TYPES, index=EXAM_TYPES.index(target["exam_type"]) if target["exam_type"] in EXAM_TYPES else 0)
-                e_subj = c2.selectbox("과목", SUBJECT_OPTIONS, index=SUBJECT_OPTIONS.index(target["subject"]) if target["subject"] in SUBJECT_OPTIONS else 0)
-                e_tag = c3.selectbox("오답 태그", ERROR_TAGS, index=ERROR_TAGS.index(target["error_tag"]) if target["error_tag"] in ERROR_TAGS else 0)
-                e_status = c4.selectbox("상태", STATUS_OPTIONS, index=STATUS_OPTIONS.index(target["status"]) if target["status"] in STATUS_OPTIONS else 0)
+                e_tag = c2.selectbox("오답 태그", ERROR_TAGS, index=ERROR_TAGS.index(target["error_tag"]) if target["error_tag"] in ERROR_TAGS else 0)
+                e_status = c3.selectbox("상태", STATUS_OPTIONS, index=STATUS_OPTIONS.index(target["status"]) if target["status"] in STATUS_OPTIONS else 0)
                 e_title = st.text_input("문항 제목", value=target["title"])
                 e_question = st.text_area("문제 텍스트", value=target["question_text"], height=100)
                 e_attempt = st.text_area("내 풀이", value=target["student_attempt"], height=100)
@@ -669,7 +645,6 @@ def main() -> None:
                         target["id"],
                         {
                             "exam_type": e_exam,
-                            "subject": e_subj,
                             "title": e_title,
                             "question_text": e_question,
                             "student_attempt": e_attempt,
@@ -695,7 +670,6 @@ def main() -> None:
                 else:
                     st.error("삭제 권한이 없거나 항목이 없습니다.")
 
-    # 4. 관리자 감사 로그
     if role == "admin" and len(tabs) > 3:
         with tabs[3]:
             try:
